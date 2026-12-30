@@ -6,6 +6,7 @@ Inspired by ref-downloader's publisher strategy registry.
 """
 
 from __future__ import annotations
+from .session_state_v2 import cancellable_sleep
 
 import contextlib
 import json
@@ -70,20 +71,14 @@ def _restore_cookies_to_context(context: Any, config: dict[str, Any]) -> None:
         from .browser_cookies import load_saved_cookies
         saved = load_saved_cookies(config)
         if saved:
-            pw_cookies = []
-            for c in saved:
-                pw_c = {"name": c.get("name", ""), "value": c.get("value", ""),
-                         "domain": c.get("domain", ""), "path": c.get("path", "/")}
-                if pw_c["domain"]:
-                    pw_cookies.append(pw_c)
-            if pw_cookies:
-                context.add_cookies(pw_cookies)
+            from .session_state_v2 import restore_cookies
+            restore_cookies(context, saved)
     except Exception:
         pass
 
 
 @contextlib.contextmanager
-def _visible_browser(config: dict[str, Any], publisher: str, *, viewport: dict | None = None):
+def _visible_browser_unlocked(config: dict[str, Any], publisher: str, *, viewport: dict | None = None):
     """Open visible stealth browser with persistent profile. Falls back to ephemeral."""
     from .browser_engine import close_shared_browser, is_available
 
@@ -98,6 +93,7 @@ def _visible_browser(config: dict[str, Any], publisher: str, *, viewport: dict |
     close_shared_browser(config)
     profile_dir = _get_profile_dir(config, publisher)
     browser = None
+    ctx = None
 
     try:
         ctx = launch_persistent_context(
@@ -111,6 +107,8 @@ def _visible_browser(config: dict[str, Any], publisher: str, *, viewport: dict |
         # Ensure cookies are loaded from saved file
         _restore_cookies_to_context(ctx, config)
     except Exception as _e:
+        if ctx is not None:
+            ctx.close()
         log.info(f"   [{publisher}] persistent context unavailable ({_e}), using ephemeral")
         _vp = viewport or {"width": 1440, "height": 900}
         browser = launch(headless=False, humanize=True,
@@ -132,6 +130,15 @@ def _visible_browser(config: dict[str, Any], publisher: str, *, viewport: dict |
             pass
 
 
+@contextlib.contextmanager
+def _visible_browser(config, publisher, *, viewport=None):
+    from .session_state_v2 import _PROFILE_LOCK, check_cancelled, state_file_lock
+    with _PROFILE_LOCK, state_file_lock(_get_profile_dir(config, publisher) / ".v2-profile.lock"):
+        check_cancelled()
+        with _visible_browser_unlocked(config, publisher, viewport=viewport) as state:
+            yield state
+
+
 def _save_all_cookie_formats(
     cookies: list[dict[str, Any]],
     publisher: str,
@@ -150,16 +157,19 @@ def _save_all_cookie_formats(
         {"name": c.get("name", ""), "value": c.get("value", ""),
          "domain": c.get("domain", ""), "path": c.get("path", "/"),
          "secure": c.get("secure", False), "expires": c.get("expires", 0),
-         "httpOnly": c.get("httpOnly", False)}
+         "httpOnly": c.get("httpOnly", False), "sameSite": c.get("sameSite", "Lax")}
         for c in cookies
     ]
-    (carsi_dir / f"{publisher.lower()}.json").write_text(
-        json.dumps(cookie_data, indent=2, ensure_ascii=False), encoding="utf-8")
+    from .session_state_v2 import atomic_json_write
+    atomic_json_write(carsi_dir / f"{publisher.lower()}.json", cookie_data)
 
     # 2. Save Netscape format (for browser-engine import)
-    netscape_text = cookies_to_netscape(cookies)
+    from .session_state_v2 import merge_cookie_file
+    merged = merge_cookie_file(cache_dir / "publisher_cookies.json", cookie_data)
+    netscape_text = cookies_to_netscape(merged)
     netscape_file = cache_dir / "publisher_cookies.txt"
-    netscape_file.write_text(netscape_text, encoding="utf-8")
+    from .session_state_v2 import atomic_text_write
+    atomic_text_write(netscape_file, netscape_text)
 
     # 3. Save publisher-domain subset
     _pub_domains = [
@@ -180,7 +190,7 @@ def _save_all_cookie_formats(
     pub_cookies = [c for c in cookie_data
                    if any(c.get("domain", "").endswith(d) for d in _pub_domains)]
     if pub_cookies:
-        _save_cookies_json(pub_cookies, cache_dir / "publisher_cookies.json")
+        merge_cookie_file(cache_dir / "publisher_cookies.json", pub_cookies)
 
     # 4. Bridge to browser-engine headless service
     try:
@@ -312,7 +322,7 @@ def _try_institutional_login(tab_id: str, config: dict[str, Any], publisher: str
         return False
 
     log.info(f"   [{publisher}] clicked institutional login: {str(sso_clicked)[:60]}")
-    time.sleep(8)
+    cancellable_sleep(8)
 
     # Step 2: Look for institution search box and search
     search_done = evaluate_js(tab_id, f"""
@@ -336,7 +346,7 @@ def _try_institutional_login(tab_id: str, config: dict[str, Any], publisher: str
 
     if search_done:
         log.info(f"   [{publisher}] searched for '{idp_en}' via {search_done}")
-        time.sleep(3)
+        cancellable_sleep(3)
 
         # Click matching institution result
         clicked = evaluate_js(tab_id, f"""
@@ -356,7 +366,7 @@ def _try_institutional_login(tab_id: str, config: dict[str, Any], publisher: str
 
         if clicked:
             log.info(f"   [{publisher}] selected institution: {clicked}")
-            time.sleep(5)
+            cancellable_sleep(5)
         else:
             log.info(f"   [{publisher}] no matching institution found for '{idp_en}'")
             return False
@@ -405,7 +415,7 @@ def _visible_institutional_login(
         log.info(f"   [{publisher}] visible browser: loading article page first...")
         try:
             page.goto(article_page, wait_until="domcontentloaded", timeout=60000)
-            time.sleep(5)
+            cancellable_sleep(5)
         except Exception:
             pass
 
@@ -425,7 +435,7 @@ def _visible_institutional_login(
                     if (a) a.click();
                 })()
             """)
-            time.sleep(8)
+            cancellable_sleep(8)
 
             title = page.title()
             url = page.url
@@ -435,7 +445,7 @@ def _visible_institutional_login(
             si = page.query_selector('#searchInstitution')
             if si:
                 si.fill(idp_en)
-                time.sleep(3)
+                cancellable_sleep(3)
                 page.evaluate(f"""
                     (name) => {{
                         const items = document.querySelectorAll('[class*="result"], [class*="suggestion"], li, a, button');
@@ -448,14 +458,14 @@ def _visible_institutional_login(
                         return false;
                     }}
                 """, idp_en)
-                time.sleep(5)
+                cancellable_sleep(5)
 
         # Wait for user to complete CAS login
         print(f"\n  请在浏览器中完成机构登录 ({idp_name})")
         print("  登录成功后浏览器会自动跳转回文章页面，程序会自动检测\n")
 
         for i in range(100):
-            time.sleep(3)
+            cancellable_sleep(3)
             try:
                 title = page.title()
                 url = page.url
@@ -523,7 +533,7 @@ def _visible_browser_download(
         log.info(f"   [{publisher}] visible browser: opening {article_url[:60]}")
         try:
             page.goto(article_url, wait_until="domcontentloaded", timeout=60000)
-            time.sleep(5)
+            cancellable_sleep(5)
         except Exception as exc:
             log.info(f"   [{publisher}] page load warning: {exc}")
 
@@ -543,7 +553,7 @@ def _visible_browser_download(
                 for direct_url in direct_urls:
                     try:
                         page.goto(direct_url, wait_until="domcontentloaded", timeout=30000)
-                        time.sleep(5)
+                        cancellable_sleep(5)
                         if "linkinghub" not in page.url:
                             log.info(f"   [{publisher}] navigated to {page.url[:60]}")
                             break
@@ -555,7 +565,7 @@ def _visible_browser_download(
             _cf_title = (page.title() or "").lower()
             if any(_sig in _cf_title for _sig in ("just a moment", "attention required", "verify", "security check", "请稍候", "正在验证", "checking", "cloudflare")):
                 log.info(f"   [{publisher}] Cloudflare challenge detected, waiting... ({_cf_wait+1}/12)")
-                time.sleep(5)
+                cancellable_sleep(5)
             else:
                 break
         else:
@@ -589,7 +599,7 @@ def _visible_browser_download(
         if not already_on_auth and not pdf_fetched:
             log.info(f"   [{publisher}] starting SSO login...")
             page.evaluate(sso_link_js)
-            time.sleep(8)
+            cancellable_sleep(8)
 
             # SSO click may have navigated the page or opened a popup
             # Check all pages in the context for the SSO/IDP page
@@ -613,7 +623,7 @@ def _visible_browser_download(
                 si = sso_page.query_selector(sel)
                 if si:
                     si.fill(idp_en)
-                    time.sleep(3)
+                    cancellable_sleep(3)
                     clicked = sso_page.evaluate(f"""
                         (name) => {{
                             const items = document.querySelectorAll('[class*="result"], [class*="suggestion"], [class*="federation"], li, a, button');
@@ -628,7 +638,7 @@ def _visible_browser_download(
                     """, idp_en)
                     if clicked:
                         log.info(f"   [{publisher}] selected institution '{idp_en}'")
-                        time.sleep(5)
+                        cancellable_sleep(5)
                         break
 
         # Wait for user to complete CAS login
@@ -637,7 +647,7 @@ def _visible_browser_download(
 
         login_ok = False
         for i in range(100):
-            time.sleep(3)
+            cancellable_sleep(3)
             # Check ALL pages in context — SSO may happen in any tab
             any_auth = False
             for ctx_page in context.pages:
@@ -660,7 +670,7 @@ def _visible_browser_download(
             return None
 
         log.info(f"   [{publisher}] login successful, downloading PDF...")
-        time.sleep(3)
+        cancellable_sleep(3)
 
         # Save cookies for future use (all formats + bridge to browser-engine)
         try:
@@ -673,7 +683,7 @@ def _visible_browser_download(
         log.info(f"   [{publisher}] reloading article page with new auth cookies...")
         try:
             page.goto(article_url, wait_until="domcontentloaded", timeout=30000)
-            time.sleep(5)
+            cancellable_sleep(5)
         except Exception:
             pass
 
@@ -709,7 +719,7 @@ def _visible_browser_download(
             log.info(f"   [{publisher}] found PDF link: {pdf_link[:60]}")
             try:
                 page.goto(pdf_link, wait_until="domcontentloaded", timeout=30000)
-                time.sleep(3)
+                cancellable_sleep(3)
             except Exception:
                 pass
 
@@ -1394,7 +1404,7 @@ def _browser_download_visible(
             """Navigate to article and return (title, html)."""
             try:
                 page.goto(article_url, wait_until="domcontentloaded", timeout=60000)
-                time.sleep(3)
+                cancellable_sleep(3)
             except Exception as e:
                 log.info(f"   [{publisher}] page load warning: {e}")
             return page.title(), page.content()
@@ -1442,7 +1452,7 @@ def _browser_download_visible(
             log.info(f"   [{publisher}] clicked SSO: {str(sso_clicked)[:60]}")
             # Wait for SSO redirects to settle (ACS → OpenAthens → IdP)
             # Use long sleep since multiple redirects happen
-            time.sleep(15)
+            cancellable_sleep(15)
 
             # Search for institution — retry on context destruction
             for _attempt in range(3):
@@ -1452,16 +1462,16 @@ def _browser_download_visible(
                           or page.query_selector('input[placeholder*="Organization"]'))
                     if si:
                         si.fill(idp_en)
-                        time.sleep(3)
+                        cancellable_sleep(3)
                         # Use keyboard to select first result (more reliable than click)
                         si.press('ArrowDown')
-                        time.sleep(1)
+                        cancellable_sleep(1)
                         si.press('Enter')
-                        time.sleep(5)
+                        cancellable_sleep(5)
                     break
                 except Exception as e:
                     if "navigation" in str(e).lower() or "destroyed" in str(e).lower():
-                        time.sleep(5)
+                        cancellable_sleep(5)
                         continue
                     log.info(f"   [{publisher}] institution search: {e}")
                     break
@@ -1472,13 +1482,13 @@ def _browser_download_visible(
 
             logged_in = False
             for _ in range(100):
-                time.sleep(3)
+                cancellable_sleep(3)
                 try:
                     cur_title = page.title()
                     cur_url = page.url
                 except Exception:
                     # Page might be navigating, wait and retry
-                    time.sleep(2)
+                    cancellable_sleep(2)
                     continue
                 is_auth = any(x in cur_title for x in _AUTH_TITLES)
                 is_auth_url = any(x in cur_url.lower() for x in _AUTH_KEYWORDS)
@@ -1542,7 +1552,7 @@ def _browser_download_visible(
         _nonlocal["pdf"] = None
         try:
             resp = page.goto(pdf_url, wait_until="domcontentloaded", timeout=30000)
-            time.sleep(3)
+            cancellable_sleep(3)
             # Check interceptor first
             if _nonlocal["pdf"]:
                 output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1702,10 +1712,10 @@ def _browser_download(
 
         # Wait for loading pages (AIP/AVS)
         if wait_for_loading > 0:
-            time.sleep(wait_for_loading)
+            cancellable_sleep(wait_for_loading)
 
         # Wait for page to settle
-        time.sleep(3)
+        cancellable_sleep(3)
 
         # Detect meta-refresh redirects (e.g., linkinghub.elsevier.com)
         # Wait longer if we're on a redirect page
@@ -1714,7 +1724,7 @@ def _browser_download(
             log.info(f"   [{publisher}] on Elsevier redirect hub, waiting for meta-refresh...")
             # Wait for the browser to follow the meta-refresh chain
             for _ in range(5):
-                time.sleep(3)
+                cancellable_sleep(3)
                 new_url = evaluate_js(tab_id, "window.location.href", config) or ""
                 if new_url != current_url and "linkinghub" not in new_url and "retrieve/pii" not in new_url:
                     log.info(f"   [{publisher}] redirected to {new_url[:80]}")
@@ -1739,10 +1749,10 @@ def _browser_download(
                 if redirect_url and isinstance(redirect_url, str) and redirect_url.startswith("http"):
                     log.info(f"   [{publisher}] manually following redirect to {redirect_url[:80]}")
                     navigate_tab(tab_id, redirect_url, config, timeout=30.0)
-                    time.sleep(5)
+                    cancellable_sleep(5)
 
             # Wait for the final page to fully render
-            time.sleep(3)
+            cancellable_sleep(3)
 
         # Get page HTML
         html = evaluate_js(tab_id, "document.documentElement.outerHTML", config) or ""
@@ -1750,7 +1760,7 @@ def _browser_download(
         # Check for anti-bot challenges
         if _is_challenge_page(html):
             log.info(f"   [{publisher}] challenge detected, waiting for auto-resolve...")
-            time.sleep(8)
+            cancellable_sleep(8)
             html = evaluate_js(tab_id, "document.documentElement.outerHTML", config) or ""
             if _is_challenge_page(html):
                 log.info(f"   [{publisher}] challenge did not resolve")
@@ -1762,7 +1772,7 @@ def _browser_download(
             log.info(f"   [{publisher}] paywall detected — trying institutional login...")
             if _try_institutional_login(tab_id, config, publisher):
                 # Login succeeded, re-fetch page content
-                time.sleep(3)
+                cancellable_sleep(3)
                 html = evaluate_js(tab_id, "document.documentElement.outerHTML", config) or html
                 current_url = evaluate_js(tab_id, "window.location.href", config) or article_url
                 if _detect_paywall(html):
@@ -1803,13 +1813,13 @@ def _browser_download(
             current_url = evaluate_js(tab_id, "window.location.href", config) or article_url
             if _is_elsevier_crasolve(str(current_url), html):
                 log.info(f"   [{publisher}] crasolve shell detected, waiting...")
-                time.sleep(5)
+                cancellable_sleep(5)
                 html = evaluate_js(tab_id, "document.documentElement.outerHTML", config) or ""
 
         # AIP-specific: check for loading page
         if publisher == "AIP" and _is_aip_loading_page(html):
             log.info(f"   [{publisher}] loading page detected, waiting...")
-            time.sleep(10)
+            cancellable_sleep(10)
             html = evaluate_js(tab_id, "document.documentElement.outerHTML", config) or ""
 
         # Get current URL after potential redirects

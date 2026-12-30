@@ -66,7 +66,8 @@ PUBLISHER_LOGIN_URLS = {
 
 def _save_cookies_json(cookies: list[dict[str, Any]], output_path: Path) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(json.dumps(cookies, indent=2, ensure_ascii=False), encoding="utf-8")
+    from .session_state_v2 import save_cookie_snapshot
+    save_cookie_snapshot(output_path, cookies)
 
 
 def cookies_to_netscape(cookies: list[dict[str, Any]]) -> str:
@@ -85,7 +86,8 @@ def cookies_to_netscape(cookies: list[dict[str, Any]]) -> str:
 
 
 def _save_cookies_netscape(cookies: list[dict[str, Any]], output_path: Path) -> None:
-    output_path.write_text(cookies_to_netscape(cookies), encoding="utf-8")
+    from .session_state_v2 import atomic_text_write
+    atomic_text_write(output_path, cookies_to_netscape(cookies))
 
 
 def _is_publisher_cookie(cookie: dict[str, Any]) -> bool:

@@ -1,6 +1,7 @@
 """Institutional login via stealth browser. Replaces Selenium for WebVPN/CARSI/EZProxy login."""
 
 from __future__ import annotations
+from .session_state_v2 import cancellable_sleep
 
 import json
 import time
@@ -201,23 +202,16 @@ def close_browser():
     _browser.close()
 
 
-def _save_cookies_json(cookies: list[dict[str, Any]], cookie_file: Path) -> None:
-    """Save cookies in JSON format (scansci-pdf compatible)."""
-    cookie_data = [
-        {"name": c["name"], "value": c["value"], "domain": c.get("domain", ""), "path": c.get("path", "/")}
-        for c in cookies
-    ]
-    cookie_file.parent.mkdir(parents=True, exist_ok=True)
-    cookie_file.write_text(
-        json.dumps(cookie_data, indent=2, ensure_ascii=False),
-        encoding="utf-8",
-    )
+def _save_cookies_json(cookies, cookie_file):
+    from .session_state_v2 import save_cookie_snapshot
+    save_cookie_snapshot(cookie_file, cookies)
 
 
 def _save_cookies_netscape(cookies: list[dict[str, Any]], cookie_file: Path) -> None:
     """Save cookies in Netscape format (browser import compatible)."""
     from .browser_cookies import cookies_to_netscape
-    cookie_file.write_text(cookies_to_netscape(cookies), encoding="utf-8")
+    from .session_state_v2 import atomic_text_write
+    atomic_text_write(cookie_file, cookies_to_netscape(cookies))
 
 
 def _import_to_browser(cookie_file: Path, config: dict[str, Any]) -> int:
@@ -292,7 +286,7 @@ def open_login_browser(
 
         elapsed = 0
         while elapsed < max_wait:
-            time.sleep(3)
+            cancellable_sleep(3)
             elapsed += 3
 
             try:
@@ -361,6 +355,13 @@ def open_login_browser(
         return (False, None, None, None) if keep_alive else False
 
     except Exception as exc:
+        if remote:
+            remote.stop()
+        if "browser" in locals():
+            try:
+                browser.close()
+            except Exception:
+                pass
         log.info(f"   [browser] Login error: {exc}")
         print(f"  登录出错: {exc}")
         return (False, None, None, None) if keep_alive else False

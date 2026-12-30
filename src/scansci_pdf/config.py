@@ -198,7 +198,7 @@ def load_config() -> dict[str, Any]:
     return _apply_compliance_profile(config)
 
 
-def save_config(config: dict[str, Any]) -> None:
+def _save_config_unlocked(config: dict[str, Any]) -> None:
     # `profile` is derived from the process environment, never persisted: the
     # same config file may be used by the full package and the Qoder edition.
     persisted = {k: v for k, v in config.items() if k != "profile"}
@@ -226,7 +226,7 @@ _VALIDATION_RULES: dict[str, tuple[type, Any, Any]] = {
 _VALID_STRATEGIES = frozenset({"fastest", "scihub_first", "scihub_only", "grey_only", "oa_first", "legal_only"})
 
 
-def update_config(key: str, value: str) -> dict[str, Any]:
+def _update_config_unlocked(key: str, value: str) -> dict[str, Any]:
     import warnings as _warnings
 
     config = load_config()
@@ -355,3 +355,15 @@ def parse_proxy_pool(value: str | None) -> list[str]:
             seen.add(proxy)
             proxies.append(proxy)
     return proxies
+
+
+def update_config(key: str, value: str):
+    from .session_state_v2 import state_file_lock
+    with state_file_lock(DATA_DIR / ".v2-config.lock"):
+        return _update_config_unlocked(key, value)
+
+
+def save_config(config):
+    from .session_state_v2 import state_file_lock, atomic_json_write
+    with state_file_lock(DATA_DIR / ".v2-config.lock"):
+        atomic_json_write(CONFIG_FILE, {k:v for k,v in config.items() if k != "profile"})

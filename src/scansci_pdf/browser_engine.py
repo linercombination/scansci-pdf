@@ -201,7 +201,8 @@ def close_shared_browser(config: dict[str, Any] | None = None) -> None:
     try:
         browser.close()
     except Exception:
-        pass
+        logger.warning("v2: browser close failed; retaining ownership")
+        return
     try:
         _unregister_browser(browser)
     except Exception:
@@ -361,7 +362,8 @@ def shutdown_shared_browser():
         try:
             browser.close()
         except Exception:
-            pass
+            logger.warning("v2: browser close failed; retaining ownership")
+            return
         _unregister_browser(browser)
         _tls.browser = None
         _tls.context = None

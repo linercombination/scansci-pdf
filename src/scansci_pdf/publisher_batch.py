@@ -1,6 +1,7 @@
 """Profile-driven browser batch downloader with retryable machine states."""
 
 from __future__ import annotations
+from .session_state_v2 import cancellable_sleep
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import base64
@@ -826,7 +827,7 @@ class PublisherBatchDownloader:
 
                 deadline = time.time() + login_timeout
                 while time.time() < deadline:
-                    time.sleep(3)
+                    cancellable_sleep(3)
                     try:
                         current_url = page.url
                     except Exception:
@@ -985,7 +986,7 @@ class PublisherBatchDownloader:
                     self._write_diagnostic(page, result, run_dir)
                     return result
 
-            time.sleep(2)
+            cancellable_sleep(2)
             if self._looks_logged_out(page):
                 self._event(result, "auth_wall_after_article_load", getattr(page, "url", ""))
                 if not self._complete_login_from_current_page(page, result):
@@ -996,7 +997,7 @@ class PublisherBatchDownloader:
                         result.state = result.reason
                         self._write_diagnostic(page, result, run_dir)
                         return result
-                time.sleep(2)
+                cancellable_sleep(2)
                 if self._looks_logged_out(page):
                     result.reason = self._login_block_reason(page) or "sso_required"
                     result.state = result.reason
@@ -1125,7 +1126,7 @@ class PublisherBatchDownloader:
                 self._event(result, "post_login_hold_auth_wall", getattr(page, "url", ""))
             else:
                 self._event(result, "post_login_hold_article_access", getattr(page, "url", ""))
-            time.sleep(min(5, max(1, int(deadline - time.time()))))
+            cancellable_sleep(min(5, max(1, int(deadline - time.time()))))
 
     def _hold_after_run(self, page: Any, result: DownloadResult) -> None:
         if not self.post_run_hold_sec:
@@ -1133,11 +1134,11 @@ class PublisherBatchDownloader:
         self._event(result, "post_run_hold", f"{self.post_run_hold_sec}s")
         deadline = time.time() + self.post_run_hold_sec
         while time.time() < deadline:
-            time.sleep(min(5, max(1, int(deadline - time.time()))))
+            cancellable_sleep(min(5, max(1, int(deadline - time.time()))))
 
     def _ensure_login(self, page: Any, result: DownloadResult) -> bool:
         page.goto(result.article_url, wait_until="domcontentloaded", timeout=60_000)
-        time.sleep(3)
+        cancellable_sleep(3)
         if not self._wait_for_challenge(page, result):
             return False
         self._dismiss_cookie_banners(page, result)
@@ -1151,10 +1152,10 @@ class PublisherBatchDownloader:
         self._event(result, "sso_start", page.url)
         self._dismiss_cookie_banners(page, result)
         self._click_sso_entry(page, result)
-        time.sleep(5)
+        cancellable_sleep(5)
         self._dismiss_cookie_banners(page, result)
         self._click_openathens_entry(page, result)
-        time.sleep(2)
+        cancellable_sleep(2)
         self._select_institution(page, result)
 
         deadline = time.time() + self.login_timeout_sec
@@ -1162,7 +1163,7 @@ class PublisherBatchDownloader:
         last_auto_action = ""
         last_auto_action_at = 0.0
         while time.time() < deadline:
-            time.sleep(3)
+            cancellable_sleep(3)
             marker = f"{self._title(page)} | {getattr(page, 'url', '')[:160]}"
             if marker != last_state:
                 self._event(result, "login_state", marker)
@@ -1186,7 +1187,7 @@ class PublisherBatchDownloader:
                 try:
                     page.goto(result.article_url, wait_until="domcontentloaded", timeout=60_000)
                     self._event(result, "institution_session_return_article", result.article_url)
-                    time.sleep(3)
+                    cancellable_sleep(3)
                     self._dismiss_cookie_banners(page, result)
                     if not self._looks_logged_out(page):
                         return True
@@ -1199,18 +1200,18 @@ class PublisherBatchDownloader:
                 return False
             if marker != last_auto_action or time.time() - last_auto_action_at > 10:
                 if self._select_institution(page, result):
-                    time.sleep(2)
+                    cancellable_sleep(2)
                     last_auto_action = marker
                     last_auto_action_at = time.time()
                     continue
                 if self._looks_logged_out(page) and self._click_sso_entry(page, result):
-                    time.sleep(2)
+                    cancellable_sleep(2)
                     self._select_institution(page, result)
                     last_auto_action = marker
                     last_auto_action_at = time.time()
                     continue
                 if self._click_openathens_entry(page, result):
-                    time.sleep(2)
+                    cancellable_sleep(2)
                     self._select_institution(page, result)
                     last_auto_action = marker
                     last_auto_action_at = time.time()
@@ -1224,7 +1225,7 @@ class PublisherBatchDownloader:
             try:
                 page.goto(result.article_url, wait_until="domcontentloaded", timeout=60_000)
                 self._event(result, "institution_session_return_article", result.article_url)
-                time.sleep(3)
+                cancellable_sleep(3)
                 self._dismiss_cookie_banners(page, result)
                 return not self._looks_logged_out(page)
             except Exception as exc:
@@ -1774,13 +1775,13 @@ class PublisherBatchDownloader:
                 if inp.is_visible(timeout=5_000):
                     inp.fill(self.institution_query)
                     self._event(result, "institution_search", selector)
-                    time.sleep(2)
+                    cancellable_sleep(2)
                     if self._click_institution_search_result(page, result):
                         return True
                     try:
                         inp.press("Enter", timeout=3_000)
                         self._event(result, "institution_search_submitted", selector)
-                        time.sleep(3)
+                        cancellable_sleep(3)
                         if self._click_institution_search_result(page, result):
                             return True
                         self._click_optional_continue(page, result)
@@ -1820,7 +1821,7 @@ class PublisherBatchDownloader:
             except Exception:
                 input_box.fill(self.institution_query)
             self._event(result, "institution_search", input_selector)
-            time.sleep(2)
+            cancellable_sleep(2)
         except Exception as exc:
             self._event(result, "institution_select_error", f"{type(exc).__name__}: {exc}")
             return False
@@ -1975,7 +1976,7 @@ class PublisherBatchDownloader:
                 input_box.fill(self.institution_query)
                 page.locator("text=Find Your Organization").last.click(timeout=5_000, no_wait_after=True)
                 self._event(result, "institution_search", f"OpenAthens: {self.institution_query}")
-                time.sleep(2)
+                cancellable_sleep(2)
                 if self._institution_query_is_tsinghua():
                     try:
                         tsinghua = page.locator("text=Tsinghua University (OpenAthens)").last
@@ -2132,7 +2133,7 @@ class PublisherBatchDownloader:
         try:
             self._return_to_record_article_if_needed(page, result, doi)
             if self._click_pdf_entry(page, result, doi=doi):
-                time.sleep(5)
+                cancellable_sleep(5)
                 if not captured["bytes"]:
                     body, final_url, block_reason = self._fetch_page_state_pdf(page)
                     if body:
@@ -2177,7 +2178,7 @@ class PublisherBatchDownloader:
                             captured["bytes"] = body
                             captured["url"] = final_url
                 self._wait_for_challenge(page, result)
-                time.sleep(3)
+                cancellable_sleep(3)
                 if not captured["bytes"]:
                     body, final_url, block_reason = self._fetch_page_state_pdf(page, extra_urls=[str(captured["deferred_url"])])
                     if body:
@@ -2504,7 +2505,7 @@ class PublisherBatchDownloader:
                 body, final_url, _block_reason = self._fetch_pdf_url_with_browser_state(candidate_url, page)
                 if body:
                     return body, final_url
-            time.sleep(2)
+            cancellable_sleep(2)
         return None, ""
 
     def _capture_loaded_pdf_viewer(self, page: Any, source_url: str) -> bytes | None:
@@ -2800,7 +2801,7 @@ class PublisherBatchDownloader:
         try:
             page.goto(result.article_url, wait_until="domcontentloaded", timeout=60_000)
             self._event(result, "record_article_return", result.article_url)
-            time.sleep(3)
+            cancellable_sleep(3)
             self._wait_for_challenge(page, result)
             self._dismiss_cookie_banners(page, result)
             return True
@@ -2845,7 +2846,7 @@ class PublisherBatchDownloader:
                     waited = True
                     result.state = "challenge_or_viewer_timeout"
                     self._event(result, "challenge_wait", str(index + 1))
-                    time.sleep(wait_interval_sec)
+                    cancellable_sleep(wait_interval_sec)
                     continue
                 if waited:
                     self._event(result, "challenge_resolved", getattr(page, "url", ""))

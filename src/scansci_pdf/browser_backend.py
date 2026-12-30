@@ -232,7 +232,7 @@ def _launch_patchright(
         except Exception as exc:  # noqa: BLE001 - try the fallback binary
             last_error = exc
     else:
-        pw.stop()
+        __import__("scansci_pdf.session_state_v2", fromlist=["stop_owned_driver"]).stop_owned_driver(pw)
         raise RuntimeError(
             f"patchright could not launch any browser: {last_error}. "
             "Install Google Chrome or run: patchright install chromium"
@@ -255,7 +255,7 @@ def _launch_patchright(
             original_close()
         finally:
             try:
-                pw.stop()
+                __import__("scansci_pdf.session_state_v2", fromlist=["stop_owned_driver"]).stop_owned_driver(pw)
             except Exception:
                 pass
 
@@ -291,7 +291,7 @@ def _launch_patchright_persistent(
         except Exception as exc:  # noqa: BLE001 - try the fallback binary
             last_error = exc
     else:
-        pw.stop()
+        __import__("scansci_pdf.session_state_v2", fromlist=["stop_owned_driver"]).stop_owned_driver(pw)
         raise RuntimeError(
             f"patchright could not launch a persistent context: {last_error}. "
             "Install Google Chrome or run: patchright install chromium"
@@ -304,7 +304,7 @@ def _launch_patchright_persistent(
             original_close()
         finally:
             try:
-                pw.stop()
+                __import__("scansci_pdf.session_state_v2", fromlist=["stop_owned_driver"]).stop_owned_driver(pw)
             except Exception:
                 pass
 
@@ -649,6 +649,8 @@ def launch(
 
     ``humanize`` is supported by Camoufox and ignored on patchright.
     """
+    from .session_state_v2 import check_cancelled
+    check_cancelled()
     backend = resolve_backend(config)
     if backend == BACKEND_EGO_LITE:
         return _launch_ego_lite(
@@ -666,7 +668,7 @@ def launch(
     return _launch_camoufox(headless=headless, proxy=proxy, args=args, humanize=humanize, **kwargs)
 
 
-def launch_persistent_context(
+def _launch_persistent_context_unlocked(
     user_data_dir: str,
     *,
     headless: bool = True,
@@ -680,6 +682,8 @@ def launch_persistent_context(
 
     Same contract as ``playwright.chromium.launch_persistent_context()``.
     """
+    from .session_state_v2 import check_cancelled
+    check_cancelled()
     backend = resolve_backend(config)
     if backend == BACKEND_EGO_LITE:
         return _launch_ego_lite_persistent(
@@ -733,3 +737,27 @@ def browser_info(config: dict[str, Any] | None = None) -> dict[str, Any]:
         info["binary"] = "camoufox"
         info["version"] = "?"
     return info
+
+
+def launch_persistent_context(user_data_dir, **kwargs):
+    """Own the profile OS lock for the entire context lifetime."""
+    from .session_state_v2 import state_file_lock, check_cancelled
+    check_cancelled()
+    lease = state_file_lock(Path(user_data_dir) / ".v2-profile.lock")
+    lease.__enter__()
+    try:
+        context = _launch_persistent_context_unlocked(user_data_dir, **kwargs)
+    except BaseException:
+        lease.__exit__(None, None, None)
+        raise
+    original_close = context.close
+    released = False
+    def close_owned_profile(*args, **kw):
+        nonlocal released
+        if released:
+            return
+        original_close(*args, **kw)
+        released = True
+        lease.__exit__(None, None, None)
+    context.close = close_owned_profile
+    return context

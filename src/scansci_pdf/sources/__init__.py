@@ -569,7 +569,9 @@ def _run_tiers_parallel(
         if cancel_event.is_set():
             return None
         try:
-            result = _try_source(fn, doi, src_output, config, label, use_tor=use_tor)
+            from ..session_state_v2 import cancellation_scope
+            with cancellation_scope(cancel_event):
+                result = _try_source(fn, doi, src_output, config, label, use_tor=use_tor)
         finally:
             # This pool is created per download (issue #57): once its worker
             # threads die, their thread-local shared browsers are unreachable
@@ -706,6 +708,7 @@ def _run_tiers_parallel(
 
         log.info(f"   All sources failed")
     finally:
+        cancel_event.set()
         # Never block termination on sources that refuse to return: cancel
         # pending futures and waive stragglers. Their own I/O deadlines
         # (connect/read timeouts, stream deadline in pdf_utils) bound how long

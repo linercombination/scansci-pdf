@@ -5,6 +5,7 @@ publishers like Elsevier, Springer Nature, Wiley, ACS, etc.
 """
 
 from __future__ import annotations
+from ..session_state_v2 import cancellable_sleep
 
 import json
 import os
@@ -179,14 +180,8 @@ class CARSIClient:
                     if cookie_file.exists():
                         try:
                             saved = json.loads(cookie_file.read_text(encoding="utf-8"))
-                            pw_cookies = []
-                            for c in saved:
-                                pw_c = {"name": c["name"], "value": c["value"], "domain": c.get("domain", ""), "path": c.get("path", "/")}
-                                if pw_c["domain"]:
-                                    pw_cookies.append(pw_c)
-                            if pw_cookies:
-                                context.add_cookies(pw_cookies)
-                                log.info(f"   [CARSI-Browser] Restored {len(pw_cookies)} cookies from file")
+                            from ..session_state_v2 import restore_cookies
+                            restore_cookies(context, saved)
                         except Exception:
                             pass
 
@@ -214,7 +209,7 @@ class CARSIClient:
                     log.info(f"   [CARSI-Browser] Loading article: {article_url[:60]}")
                     try:
                         page.goto(article_url, wait_until="domcontentloaded", timeout=60000)
-                        time.sleep(5)
+                        cancellable_sleep(5)
                     except Exception:
                         pass
 
@@ -227,7 +222,7 @@ class CARSIClient:
                     for _cf_wait in range(12):
                         if is_cloudflare_challenge(page.title() or ""):
                             log.info(f"   [CARSI-Browser] Cloudflare challenge detected, waiting... ({_cf_wait+1}/12)")
-                            time.sleep(5)
+                            cancellable_sleep(5)
                         else:
                             break
                     else:
@@ -253,35 +248,13 @@ class CARSIClient:
                         log.info(f"   [CARSI-Browser] paywall check error (likely Cloudflare): {_e}")
                         needs_login = True
 
-                    # Even if page looks accessible, verify cookies work by
-                    # trying a quick pdfft probe. ScienceDirect may accept
-                    # expired cookies without showing a paywall, but return
-                    # HTML instead of PDF for /pdfft requests.
-                    cookies_valid = False
-                    if has_cookies and not needs_login:
-                        pii_from_url = ""
-                        _pm = re.search(r"pii/([A-Z0-9]+)", page.url)
-                        if _pm:
-                            pii_from_url = _pm.group(1)
-                        if pii_from_url:
-                            try:
-                                probe_ok = page.evaluate(f"""
-                                    (async () => {{
-                                        try {{
-                                            const r = await fetch('/science/article/pii/{pii_from_url}/pdfft',
-                                                {{credentials: 'include', headers: {{'Accept': 'application/pdf'}}}});
-                                            const ct = r.headers.get('content-type') || '';
-                                            return r.ok && ct.includes('pdf');
-                                        }} catch(e) {{ return false; }}
-                                    }})()
-                                """)
-                                cookies_valid = bool(probe_ok)
-                                if cookies_valid:
-                                    log.info("   [CARSI-Browser] Cookie probe OK, skipping login")
-                                else:
-                                    log.info("   [CARSI-Browser] Cookie probe failed, re-login needed")
-                            except Exception:
-                                log.info("   [CARSI-Browser] Cookie probe error, will re-login")
+                    # Probe this publisher's actual PDF, not ScienceDirect-only PII.
+                    from ..session_state_v2 import publisher_pdf_url, probe_pdf_access
+                    probe_url = publisher_pdf_url(cfg, doi, page.url)
+                    cookies_valid = probe_pdf_access(page, probe_url) if probe_url else None
+                    if cookies_valid is None:
+                        log.info("   [CARSI-Browser] Access probe inconclusive; no automatic re-login")
+                        return None
 
                     if not cookies_valid:
                         # Step 2: Navigate to "Institutional login" link on article page
@@ -299,7 +272,7 @@ class CARSIClient:
                             except Exception:
                                 pass
 
-                        time.sleep(8)
+                        cancellable_sleep(8)
 
                         # Step 3: Search for institution in the WAYF page
                         search_input = page.query_selector('#searchInstitution')
@@ -311,17 +284,17 @@ class CARSIClient:
 
                         if search_input:
                             search_input.fill(idp_en)
-                            time.sleep(3)
+                            cancellable_sleep(3)
                             log.info(f"   [CARSI-Browser] Searched for '{idp_en}'")
 
                             # Click matching institution
                             clicked = page.evaluate(_INSTITUTION_CLICK_JS, idp_en)
                             if clicked:
                                 log.info(f"   [CARSI-Browser] Selected: {clicked}")
-                                time.sleep(5)
+                                cancellable_sleep(5)
                             else:
                                 search_input.press("Enter")
-                                time.sleep(3)
+                                cancellable_sleep(3)
                         else:
                             log.info("   [CARSI-Browser] No institution search box found")
 
@@ -334,7 +307,7 @@ class CARSIClient:
                         if any(x in url.lower() for x in _ak) or any(x in title for x in _at):
                             log.info("   [CARSI-Browser] CAS login required. Please log in...")
                             for i in range(100):
-                                time.sleep(3)
+                                cancellable_sleep(3)
                                 try:
                                     title = page.title()
                                     url = page.url
@@ -357,11 +330,11 @@ class CARSIClient:
                             log.info("   [CARSI-Browser] Already authenticated")
 
                     # Step 5: Navigate to article (with CARSI auth now)
-                    time.sleep(2)
+                    cancellable_sleep(2)
                     log.info(f"   [CARSI-Browser] Navigating to article: {article_url[:60]}")
                     try:
                         page.goto(article_url, wait_until="domcontentloaded", timeout=30000)
-                        time.sleep(5)
+                        cancellable_sleep(5)
                     except Exception:
                         pass
 
@@ -395,7 +368,7 @@ class CARSIClient:
                         captured_pdf.clear()
                         try:
                             page.goto(pdf_url, wait_until="commit", timeout=30000)
-                            time.sleep(5)
+                            cancellable_sleep(5)
                         except Exception:
                             pass
                         saved = _try_save_captured()
@@ -411,7 +384,7 @@ class CARSIClient:
                         captured_pdf.clear()
                         try:
                             page.goto(found_pdf, wait_until="commit", timeout=30000)
-                            time.sleep(5)
+                            cancellable_sleep(5)
                         except Exception:
                             pass
                         saved = _try_save_captured()
@@ -437,7 +410,7 @@ class CARSIClient:
                     """)
                     if click_result:
                         log.info(f"   [CARSI-Browser] Clicked: {str(click_result)[:80]}")
-                        time.sleep(8)
+                        cancellable_sleep(8)
                         saved = _try_save_captured()
                         if saved:
                             return saved
@@ -474,12 +447,15 @@ class CARSIClient:
             return False
 
         sess = self._get_session(publisher)
-        for cookie in cookies:
+        from ..session_state_v2 import normalize_cookies
+        for cookie in normalize_cookies(cookies):
             sess.cookies.set(
                 cookie["name"],
                 cookie["value"],
                 domain=cookie.get("domain", ""),
                 path=cookie.get("path", "/"),
+                expires=int(cookie["expires"]) if cookie.get("expires", 0) > 0 else None,
+                secure=cookie.get("secure", False),
             )
         return self._validate_session(publisher)
 
@@ -489,27 +465,13 @@ class CARSIClient:
             return False
         sess = self._get_session(publisher)
 
-        # Check cookie file freshness — accept if < 24h old
-        cookie_file = self._cookie_path(publisher)
-        try:
-            age_hours = (time.time() - os.path.getmtime(cookie_file)) / 3600
-            if age_hours > 24:
-                log.info(f"   [CARSI] Cookies for {publisher} expired ({age_hours:.1f}h old)")
-                return False
-        except OSError:
+        # Requires an explicitly configured protected probe URL; homepage 200 is not auth.
+        probe_url = self.config.get("session_probe_urls", {}).get(publisher)
+        if not probe_url:
             return False
-
-        # Validate by hitting a publisher page that requires auth
-        # Use the main domain, not login_url (which always contains "login")
         try:
-            test_url = f"https://{cfg.domains[0]}/"
-            resp = sess.get(test_url, timeout=15, allow_redirects=True)
-            # If we get redirected to a SSO/CAS/WAYF page, session is invalid
-            url_lower = resp.url.lower()
-            sso_keywords = ("wayf", "shibboleth", "saml", "idp.bayern", "passport")
-            if any(k in url_lower for k in sso_keywords):
-                return False
-            return resp.status_code == 200
+            resp = sess.get(probe_url, timeout=15, allow_redirects=True)
+            return resp.status_code == 200 and resp.content.startswith(b"%PDF-")
         except requests.RequestException:
             return False
 
